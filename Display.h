@@ -154,7 +154,6 @@
   #define REFRESH_PERIOD 300000
 #elif BOARD_MODEL == BOARD_HELTEC_WIRELESS_PAPER
   WirelessPaperEPD display(pin_disp_cs, pin_disp_dc, pin_disp_reset, pin_disp_busy, displaySPI);
-  uint32_t last_epd_refresh = 0;
   uint32_t last_epd_full_refresh = 0;
   uint32_t epd_frame_hash = 0;
   uint8_t epd_fast_refresh_count = 0;
@@ -403,6 +402,9 @@ bool display_init() {
         printf("[init] Wireless Paper e-paper panel: %s\n", display.panel_name());
         display.init(0);
         display.setFullWindow();
+        if (!display.startRefreshTask()) {
+          printf("[init] Could not start e-paper refresh task, refreshes will block\n");
+        }
       }
       epd_update_interval = 1000/epd_update_fps;
       disp_target_fps = 1;
@@ -1137,22 +1139,46 @@ void display_recondition() {
 }
 
 bool epd_blanked = false;
+#if BOARD_MODEL == BOARD_HELTEC_WIRELESS_PAPER
+  // Hand the frame buffer to the refresh task. A full refresh is forced every
+  // REFRESH_PERIOD, and after EPD_MAX_FAST_REFRESHES fast ones, to clear the
+  // ghosting that fast refreshes leave behind.
+  void epd_push(bool force_full = false) {
+    bool full = force_full
+             || millis()-last_epd_full_refresh >= REFRESH_PERIOD
+             || epd_fast_refresh_count >= EPD_MAX_FAST_REFRESHES;
+    display.requestRefresh(!full);
+    if (full) {
+      last_epd_full_refresh = millis();
+      epd_fast_refresh_count = 0;
+    } else {
+      epd_fast_refresh_count++;
+    }
+  }
+#endif
+
 #if HAS_EPD
   void epd_blank(bool full_update = true) {
     display.setFullWindow();
     display.fillScreen(SSD1306_WHITE);
-    display.display(full_update);
     #if BOARD_MODEL == BOARD_HELTEC_WIRELESS_PAPER
-      last_epd_full_refresh = millis();
-      epd_fast_refresh_count = 0;
+      // The panel stays blank for a long time, so clear it with a full
+      // refresh instead of leaving fast-refresh ghosting on screen.
+      epd_push(true);
       epd_frame_hash = 0;
+    #else
+      display.display(full_update);
     #endif
   }
 
   void epd_black(bool full_update = true) {
     display.setFullWindow();
     display.fillScreen(SSD1306_BLACK);
-    display.display(full_update);
+    #if BOARD_MODEL == BOARD_HELTEC_WIRELESS_PAPER
+      epd_push(true);
+    #else
+      display.display(full_update);
+    #endif
   }
 #endif
 
@@ -1178,6 +1204,12 @@ bool epd_blanked = false;
 #endif
 
 void update_display(bool blank = false) {
+  #if BOARD_MODEL == BOARD_HELTEC_WIRELESS_PAPER
+    // The refresh task owns the frame buffer until the panel is done, and
+    // GxEPD2 reads the buffer again after a fast refresh. Drawing now would
+    // corrupt the frame being pushed, so try again on a later loop pass.
+    if (display.refreshing()) return;
+  #endif
   display_updating = true;
   if (blank == true) {
     last_disp_update = millis()-disp_update_interval-1;
@@ -1271,19 +1303,10 @@ void update_display(bool blank = false) {
           epd_blanked = false;
         }
       #elif BOARD_MODEL == BOARD_HELTEC_WIRELESS_PAPER
-        // Push a frame only when something changed, never faster than the
-        // e-paper interval, and periodically as a full refresh to clear the
-        // ghosting that fast refreshes leave behind.
-        if (current-last_epd_refresh >= epd_update_interval && (epd_frame_changed() || epd_blanked)) {
-          if (current-last_epd_full_refresh >= REFRESH_PERIOD || epd_fast_refresh_count >= EPD_MAX_FAST_REFRESHES) {
-            display.display(false);
-            last_epd_full_refresh = millis();
-            epd_fast_refresh_count = 0;
-          } else {
-            display.display(true);
-            epd_fast_refresh_count++;
-          }
-          last_epd_refresh = millis();
+        // Push a frame only when something changed, and leave the panel idle
+        // for at least the e-paper interval after the previous refresh ended.
+        if (current-display.refreshDoneAt() >= epd_update_interval && (epd_frame_changed() || epd_blanked)) {
+          epd_push();
           epd_blanked = false;
         }
       #elif BOARD_MODEL != BOARD_TDECK && BOARD_MODEL != BOARD_HELTEC_TRACKER_V2

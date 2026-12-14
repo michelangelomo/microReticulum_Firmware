@@ -2818,7 +2818,9 @@ void sleep_now() {
       #endif
       #if BOARD_MODEL == BOARD_HELTEC_WIRELESS_PAPER
           #if HAS_DISPLAY
-            if (disp_ready) display.hibernate();
+            // Cutting Vext while the controller is still driving a refresh
+            // can leave the image half-drawn, so let the refresh task finish.
+            if (disp_ready) { display.waitIdle(5000); display.hibernate(); }
           #endif
           digitalWrite(Vext, VEXT_OFF);
       #endif

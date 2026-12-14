@@ -28,6 +28,17 @@
 // Fitipower controller and HIGH on the Solomon Systech one. Only the matching
 // GxEPD2_BW instance is then allocated, and every call the firmware makes on
 // the display is forwarded to it.
+//
+// A panel refresh keeps the controller's BUSY line high for a long time: a
+// few hundred milliseconds for a fast refresh and 2-3 seconds for a full one.
+// GxEPD2 waits for it inside display(), and the Meshtastic fork has no busy
+// callback to do other work meanwhile. Waiting in the main loop would stop the
+// radio from being serviced, because on ESP32 the SX1262 interrupt only flags
+// a pending packet and loop() reads it out. Refreshes therefore run in a
+// dedicated FreeRTOS task on the other core. The panel has its own SPI bus, so
+// the task never contends with the radio. While a refresh is in flight the
+// task owns the frame buffer, and callers must not draw until refreshing()
+// returns false.
 
 #ifndef WIRELESS_PAPER_EPD_H
 #define WIRELESS_PAPER_EPD_H
@@ -35,6 +46,9 @@
 #include <Arduino.h>
 #include <SPI.h>
 #include <GxEPD2_BW.h>
+#include <atomic>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
 
 class WirelessPaperEPD {
 public:
@@ -75,6 +89,55 @@ public:
       _gfx = _a367;
     }
     return _gfx != nullptr;
+  }
+
+  // Start the task that performs refreshes in the background. If it cannot be
+  // created, requestRefresh() falls back to a blocking refresh.
+  bool startRefreshTask() {
+    if (_task != nullptr) return true;
+    if (_gfx == nullptr) return false;
+    #if CONFIG_FREERTOS_UNICORE
+      const BaseType_t core = 0;
+    #else
+      const BaseType_t core = (ARDUINO_RUNNING_CORE == 0) ? 1 : 0;
+    #endif
+    if (xTaskCreatePinnedToCore(refreshTask, "epd_refresh", REFRESH_TASK_STACK, this, 1, &_task, core) != pdPASS) {
+      _task = nullptr;
+      return false;
+    }
+    return true;
+  }
+
+  // Push the frame buffer to the panel. fast = true requests a fast refresh,
+  // false a full one. Returns immediately when the refresh task is running.
+  // Ignored while a refresh is already in flight.
+  void requestRefresh(bool fast) {
+    if (_gfx == nullptr || _refreshing.load()) return;
+    if (_task == nullptr) {
+      display(fast);
+      _refresh_done_at.store(millis());
+      return;
+    }
+    _refresh_fast = fast;
+    _refreshing.store(true);
+    xTaskNotifyGive(_task);
+  }
+
+  // True while the refresh task owns the frame buffer.
+  bool refreshing() const { return _refreshing.load(); }
+
+  // millis() timestamp of the moment the last refresh finished.
+  uint32_t refreshDoneAt() const { return _refresh_done_at.load(); }
+
+  // Block until any refresh in flight has finished, for callers that are
+  // about to power the panel down. Returns false on timeout.
+  bool waitIdle(uint32_t timeout_ms) {
+    uint32_t start = millis();
+    while (_refreshing.load()) {
+      if (millis() - start >= timeout_ms) return false;
+      delay(1);
+    }
+    return true;
   }
 
   bool ready() const { return _gfx != nullptr; }
@@ -138,6 +201,23 @@ public:
   }
 
 private:
+  static const uint32_t REFRESH_TASK_STACK = 4096;
+
+  static void refreshTask(void* arg) {
+    WirelessPaperEPD* self = static_cast<WirelessPaperEPD*>(arg);
+    for (;;) {
+      ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+      self->display(self->_refresh_fast);
+      self->_refresh_done_at.store(millis());
+      self->_refreshing.store(false);
+    }
+  }
+
+  TaskHandle_t _task = nullptr;
+  volatile bool _refresh_fast = true;
+  std::atomic<bool> _refreshing{false};
+  std::atomic<uint32_t> _refresh_done_at{0};
+
   int16_t _cs, _dc, _rst, _busy;
   SPIClass& _spi;
   Panel _panel = PANEL_UNKNOWN;
