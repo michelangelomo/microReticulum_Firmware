@@ -49,6 +49,7 @@
 #define OP_RX_TX_FALLBACK_MODE_6X   0x93
 #define OP_REGULATOR_MODE_6X        0x96
 #define OP_CALIBRATE_IMAGE_6X       0x98
+#define OP_CLEAR_DEVICE_ERRORS_6X   0x07
 
 #define MASK_CALIBRATE_ALL          0x7f
 
@@ -450,9 +451,23 @@ int sx126x::begin(uint32_t frequency) {
   if (!_preinit_done) { if (!preInit()) { return false; } }
   if (_rxen != -1) { pinMode(_rxen, OUTPUT); }
 
-  calibrate();
-  calibrate_image(frequency);
-  enableTCXO();
+  #if BOARD_MODEL == BOARD_HELTEC_WIRELESS_PAPER
+    // The 32 MHz reference is a TCXO fed from DIO3, so nothing runs from it
+    // until DIO3 is configured. Calibrating first fails: the chip reports
+    // XOSC_START_ERR (0x0020) and the PLL, ADC and image rejection stay
+    // uncalibrated. Power the TCXO, drop the start-up error, then calibrate.
+    uint8_t standby_rc = MODE_STDBY_RC_6X;
+    executeOpcode(OP_STANDBY_6X, &standby_rc, 1);
+    enableTCXO();
+    uint8_t clear_errors[2] = {0};
+    executeOpcode(OP_CLEAR_DEVICE_ERRORS_6X, clear_errors, 2);
+    calibrate();
+    calibrate_image(frequency);
+  #else
+    calibrate();
+    calibrate_image(frequency);
+    enableTCXO();
+  #endif
   loraMode();
   standby();
 
